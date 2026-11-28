@@ -27,6 +27,7 @@ pub struct Status {
     pub subdetail: String,
     pub game_id: Option<u64>,
     pub source: Option<&'static str>,
+    pub local_log_status: Option<String>,
 }
 
 impl Default for Status {
@@ -40,6 +41,7 @@ impl Default for Status {
             subdetail: String::new(),
             game_id: None,
             source: None,
+            local_log_status: None,
         }
     }
 }
@@ -273,7 +275,8 @@ impl Session {
             && let Some(watch) = &mut self.watch
         {
             self.next_local = Some(Instant::now() + emulator::CHECK_INTERVAL);
-            let snapshot = watch.poll();
+            let (snapshot, message) = watch.poll();
+            self.status.local_log_status = Some(message);
             self.update_local(snapshot);
         }
         if Instant::now() >= self.next_ra {
@@ -547,6 +550,11 @@ fn run(
                     &log_path,
                     &format!("Activity source {}", update.source.unwrap_or("None")),
                 );
+            }
+            if last.local_log_status != update.local_log_status
+                && let Some(message) = &update.local_log_status
+            {
+                log(&log_path, &format!("Emulator log: {message}"));
             }
             *output.lock().unwrap() = update.clone();
             last = update;

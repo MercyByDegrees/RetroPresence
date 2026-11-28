@@ -25,7 +25,7 @@ use windows_sys::Win32::{
 };
 
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(1);
-const MAX_LOG_TAIL: u64 = 256 * 1024;
+const MAX_LOG_TAIL: u64 = 2 * 1024 * 1024;
 const MAX_LINE: usize = 8192;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,6 +87,7 @@ struct ActivityLog {
     scene: String,
     disc_title: String,
     awaiting_disc_name: bool,
+    scene_without_game: bool,
     session: u64,
 }
 
@@ -106,8 +107,7 @@ impl ActivityLog {
             if line.starts_with("Disc changed to ") {
                 self.awaiting_disc_name = true;
                 self.disc_title.clear();
-                self.id = None;
-                self.scene.clear();
+                self.clear_game();
             } else if self.awaiting_disc_name
                 && let Some(title) = line.strip_prefix("Name: ")
             {
@@ -123,9 +123,8 @@ impl ActivityLog {
             }
         }
         if let Some(id) = line.strip_prefix("Unloading game ").and_then(positive_id) {
-            if self.id == Some(id) {
-                self.id = None;
-                self.scene.clear();
+            if self.id.is_none_or(|active| active == id) {
+                self.clear_game();
             }
         } else if matches!(
             line,
@@ -133,20 +132,28 @@ impl ActivityLog {
         ) || line.starts_with("Loading game failed:")
             || line.starts_with("Unknown game '")
         {
-            self.id = None;
-            self.scene.clear();
-        } else if let Some(scene) = line.strip_prefix("Rich presence updated:")
-            && self.id.is_some()
-        {
-            self.scene = display_text(scene);
+            self.clear_game();
+        } else if let Some(scene) = line.strip_prefix("Rich presence updated:") {
+            if self.id.is_some() {
+                self.scene = display_text(scene);
+            } else {
+                self.scene_without_game = !scene.trim().is_empty();
+            }
         }
     }
 
     fn load(&mut self, id: u64, title: String) {
+        self.clear_game();
         self.id = Some(id);
         self.title = title;
-        self.scene.clear();
         self.session += 1;
+    }
+
+    fn clear_game(&mut self) {
+        self.id = None;
+        self.title.clear();
+        self.scene.clear();
+        self.scene_without_game = false;
     }
 
     fn snapshot(&self, emulator: Emulator, started: u64) -> Option<LocalGame> {
@@ -354,6 +361,7 @@ struct Source {
     override_path: PathBuf,
     process: Option<Process>,
     path: Option<PathBuf>,
+    log_readable: bool,
     tail: Tail,
 }
 
@@ -364,11 +372,13 @@ impl Source {
             override_path,
             process: None,
             path: None,
+            log_readable: false,
             tail: Tail::default(),
         }
     }
 
     fn update(&mut self, process: Option<Process>) -> Option<LocalGame> {
+        self.log_readable = false;
         if self.process != process {
             self.process = process;
             self.path = None;
@@ -383,7 +393,8 @@ impl Source {
             self.path = Some(path.clone());
             self.tail = Tail::default();
         }
-        if self.tail.read(self.emulator, &path).is_err() {
+        self.log_readable = self.tail.read(self.emulator, &path).is_ok();
+        if !self.log_readable {
             return None;
         }
         self.tail.activity.snapshot(self.emulator, process.started)
@@ -391,10 +402,18 @@ impl Source {
 
     fn find_log(&self, process: &Process) -> Option<PathBuf> {
         let mut candidates = Vec::new();
+        let log = self.emulator.log_name();
+        let mut folders = Vec::new();
         if !self.override_path.as_os_str().is_empty() {
-            candidates.push(self.override_path.clone());
+            if !is_local_path(&self.override_path) {
+                return None;
+            }
+            if self.override_path.is_dir() {
+                folders.push(self.override_path.clone());
+            } else {
+                candidates.push(self.override_path.clone());
+            }
         } else {
-            let mut folders = Vec::new();
             if let Some(folder) = process.executable.parent() {
                 folders.push(folder.to_path_buf());
             }
@@ -412,13 +431,10 @@ impl Source {
                     );
                 }
             }
-            let log = self.emulator.log_name();
-            for folder in folders {
-                if self.emulator == Emulator::Pcsx2 {
-                    candidates.push(folder.join("logs").join(log));
-                }
-                candidates.push(folder.join(log));
-            }
+        }
+        for folder in folders {
+            candidates.push(folder.join("logs").join(log));
+            candidates.push(folder.join(log));
         }
         candidates
             .into_iter()
@@ -430,6 +446,19 @@ impl Source {
             })
             .max_by_key(|(updated, _)| *updated)
             .map(|(_, path)| path)
+    }
+
+    fn log_status(&self) -> String {
+        let emulator = self.emulator.name();
+        if !self.log_readable {
+            format!("Waiting for a readable {emulator} log. Check the log path and file logging.")
+        } else if self.tail.activity.scene_without_game {
+            format!(
+                "{emulator} is logging scenes. Stop and boot the game again so the log includes its title."
+            )
+        } else {
+            format!("Reading the {emulator} log. Waiting for a game to start.")
+        }
     }
 }
 
@@ -447,18 +476,52 @@ impl Watch {
         }
     }
 
-    pub fn poll(&mut self) -> Option<LocalGame> {
-        self.sources
+    pub fn poll(&mut self) -> (Option<LocalGame>, String) {
+        let game = self
+            .sources
             .iter_mut()
             .zip(running_emulators())
             .filter_map(|(source, process)| source.update(process))
-            .max_by_key(|game| game.session)
+            .max_by_key(|game| game.session);
+        let status = match &game {
+            Some(game) => format!("Using local activity from {}.", game.emulator.name()),
+            None => self
+                .sources
+                .iter()
+                .filter_map(|source| Some((source.process.as_ref()?.started, source)))
+                .max_by_key(|(started, _)| *started)
+                .map_or_else(
+                    || "Waiting for DuckStation or PCSX2 to run.".into(),
+                    |(_, source)| source.log_status(),
+                ),
+        };
+        (game, status)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reports_scene_only_log_until_the_game_is_loaded() {
+        let duck = Emulator::DuckStation;
+        let mut source = Source::new(duck, PathBuf::new());
+        source.log_readable = true;
+        source
+            .tail
+            .activity
+            .consume(duck, "I/Achievements: Rich presence updated: Title Screen");
+        assert!(source.tail.activity.snapshot(duck, 1).is_none());
+        assert!(source.log_status().contains("Stop and boot the game again"));
+
+        source.tail.activity.consume(
+            duck,
+            "I/Achievements: Game loaded: 'Fixture Game' (ID: 42, Achievements: Yes, Leaderboards: No)",
+        );
+        assert_eq!(source.tail.activity.snapshot(duck, 1).unwrap().id, 42);
+        assert!(!source.tail.activity.scene_without_game);
+    }
 
     #[test]
     fn reads_duckstation_loaded_game_and_replaces_scene_on_switch() {

@@ -23,9 +23,9 @@ In RetroPresence, open **Emulators**, enable **Use local emulator activity**, an
 
 - **DuckStation** — In **Settings → Advanced**, enable **Log To File** and set **Log Level** to **Developer** so game unloads are also logged. RetroPresence looks for `duckstation.log` in the emulator's user directory or beside its executable.
 - **PCSX2** — Keep file logging enabled. It is on by default in current builds. RetroPresence looks for `emulog.txt` under the PCSX2 `logs` folder, such as `Documents\PCSX2\logs`, or beside the executable.
-- If the log is in a custom location, paste its full local path into the corresponding **Emulators** field and save. Start or restart the game after enabling file logging.
+- If the log is in a custom location, paste the full path to the log file or its folder into the corresponding **Emulators** field and save. If you enabled logging during a game, stop the game and boot it again once so the log records its title and game ID.
 
-RetroPresence checks the logs once per second and groups rapid changes before sending them to Discord or Yapfast. **Status** shows the source of the current activity. This preview reads the built-in RetroAchievements integration's log entries. If it cannot identify a local game, it uses RetroAchievements activity. Achievement progress follows the RetroAchievements polling interval.
+RetroPresence checks the logs once per second and groups rapid changes before sending them to Discord or Yapfast. **Status** shows the source of the current activity, and **Emulators** shows whether the log is readable and contains a game-start entry. This preview reads the built-in RetroAchievements integration's log entries. If it cannot identify a local game, it uses RetroAchievements activity. Achievement progress follows the RetroAchievements polling interval.
 
 ## Build and test
 

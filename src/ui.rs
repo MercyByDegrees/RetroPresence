@@ -493,7 +493,8 @@ impl Dashboard {
                 .into_iter()
                 .any(|path| !path.as_os_str().is_empty() && !emulator::is_local_path(path))
             {
-                self.message = "Enter a full local log path or leave it blank.".into();
+                self.message =
+                    "Enter a full local path to a log file or folder, or leave it blank.".into();
                 self.repaint();
                 return false;
             }
@@ -835,7 +836,7 @@ impl Dashboard {
                 );
                 text(
                     dc,
-                    "DuckStation log path (optional)",
+                    "DuckStation log file or folder (optional)",
                     area(left + 16, 221, inner - 32, 22),
                     self.body,
                     TEXT,
@@ -843,7 +844,7 @@ impl Dashboard {
                 );
                 text(
                     dc,
-                    "PCSX2 log path (optional)",
+                    "PCSX2 log file or folder (optional)",
                     area(left + 16, 289, inner - 32, 22),
                     self.body,
                     TEXT,
@@ -857,6 +858,25 @@ impl Dashboard {
                     MUTED,
                     DT_SINGLELINE | DT_END_ELLIPSIS,
                 );
+                if self.settings.local_emulator_activity {
+                    let status =
+                        self.snapshot
+                            .local_log_status
+                            .as_deref()
+                            .unwrap_or(if self.running {
+                                "Save settings to start checking the emulator log."
+                            } else {
+                                "Save settings and connect from Status to check the emulator log."
+                            });
+                    text(
+                        dc,
+                        status,
+                        area(left + 16, 391, inner - 32, 52),
+                        self.body,
+                        MUTED,
+                        DT_WORDBREAK,
+                    );
+                }
             }
             Page::About => {
                 card(dc, left, 103, inner, 268);
