@@ -1,30 +1,11 @@
-use crate::config::{NAME, Settings, VERSION, wide};
+use crate::{config::Settings, http::Session};
 use chrono::DateTime;
 use serde_json::Value;
-use std::{ffi::c_void, io, ptr};
-use windows_sys::Win32::Networking::WinHttp::*;
+use std::io;
 
 const API: &str = "api.retroachievements.org";
 const LEGACY: &str = "retroachievements.org";
 const MAX_RESPONSE: usize = 8 * 1024 * 1024;
-
-struct HttpHandle(*mut c_void);
-impl HttpHandle {
-    fn new(value: *mut c_void) -> io::Result<Self> {
-        if value.is_null() {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(Self(value))
-        }
-    }
-}
-impl Drop for HttpHandle {
-    fn drop(&mut self) {
-        unsafe {
-            WinHttpCloseHandle(self.0);
-        }
-    }
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Profile {
@@ -55,23 +36,14 @@ pub enum PlayMode {
 }
 
 pub struct Client {
-    session: HttpHandle,
+    session: Session,
 }
 
 impl Client {
     pub fn new() -> io::Result<Self> {
-        let agent = wide(&format!("{NAME}/{VERSION}"));
-        let session = HttpHandle::new(unsafe {
-            WinHttpOpen(
-                agent.as_ptr(),
-                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                ptr::null(),
-                ptr::null(),
-                0,
-            )
-        })?;
-        check(unsafe { WinHttpSetTimeouts(session.0, 5000, 5000, 6000, 6000) })?;
-        Ok(Self { session })
+        Ok(Self {
+            session: Session::new()?,
+        })
     }
 
     pub fn profile(&self, settings: &Settings) -> io::Result<Profile> {
@@ -226,102 +198,21 @@ impl Client {
     }
 
     fn get_json(&self, host: &str, path: &str, headers: &str) -> io::Result<Value> {
-        let host = wide(host);
-        let resource = wide(path);
-        let headers = wide(headers);
-        let method = wide("GET");
-        let connection =
-            HttpHandle::new(unsafe { WinHttpConnect(self.session.0, host.as_ptr(), 443, 0) })?;
-        let request = HttpHandle::new(unsafe {
-            WinHttpOpenRequest(
-                connection.0,
-                method.as_ptr(),
-                resource.as_ptr(),
-                ptr::null(),
-                ptr::null(),
-                ptr::null(),
-                WINHTTP_FLAG_SECURE,
-            )
-        })?;
-        let redirect = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
-        // The authorization header must stay on the configured RA host.
-        check(unsafe {
-            WinHttpSetOption(
-                request.0,
-                WINHTTP_OPTION_REDIRECT_POLICY,
-                (&redirect as *const u32).cast(),
-                4,
-            )
-        })?;
-        check(unsafe {
-            WinHttpSendRequest(
-                request.0,
-                headers.as_ptr(),
-                (headers.len() - 1) as u32,
-                ptr::null(),
-                0,
-                0,
-                0,
-            )
-        })?;
-        check(unsafe { WinHttpReceiveResponse(request.0, ptr::null_mut()) })?;
-        let mut status = 0u32;
-        let mut size = 4u32;
-        check(unsafe {
-            WinHttpQueryHeaders(
-                request.0,
-                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                ptr::null(),
-                (&mut status as *mut u32).cast(),
-                &mut size,
-                ptr::null_mut(),
-            )
-        })?;
-        if status != 200 {
-            return Err(io::Error::other(match status {
+        let response = self.session.get(host, path, headers)?;
+        if response.status != 200 {
+            return Err(io::Error::other(match response.status {
                 401 | 403 => "RetroAchievements rejected the account or API key".to_string(),
                 429 => "RetroAchievements asked the app to slow down".to_string(),
-                _ => format!("RetroAchievements returned HTTP {status}"),
+                status => format!("RetroAchievements returned HTTP {status}"),
             }));
         }
-        let mut body = Vec::new();
-        let mut read_buffer = [0u8; 8192];
-        loop {
-            let mut length = 0u32;
-            check(unsafe {
-                WinHttpReadData(
-                    request.0,
-                    read_buffer.as_mut_ptr().cast(),
-                    read_buffer.len() as u32,
-                    &mut length,
-                )
-            })?;
-            if length == 0 {
-                break;
-            }
-            if body.len() + length as usize > MAX_RESPONSE {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "RetroAchievements response was too large",
-                ));
-            }
-            body.extend_from_slice(&read_buffer[..length as usize]);
-        }
         // Do not propagate a response body or a credential-bearing URL to logs.
-        serde_json::from_slice(&body).map_err(|_| {
+        serde_json::from_slice(&response.body(MAX_RESPONSE)?).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 "RetroAchievements returned invalid JSON",
             )
         })
-    }
-}
-
-fn check(status: i32) -> io::Result<()> {
-    if status == 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
     }
 }
 

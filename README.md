@@ -27,6 +27,12 @@ In RetroPresence, open **Emulators**, enable **Use local emulator activity**, an
 
 RetroPresence checks the logs once per second and groups rapid changes before sending them to Discord or Yapfast. **Status** shows the source of the current activity, and **Emulators** shows whether the log is readable and contains a game-start entry. This preview reads the built-in RetroAchievements integration's log entries. If it cannot identify a local game, it uses RetroAchievements activity. Achievement progress follows the RetroAchievements polling interval.
 
+## Updates
+
+RetroPresence checks GitHub for a newer stable release when it starts. It stays silent if there is nothing to install. To check manually, open **About → Check for Updates**. RetroPresence asks before downloading or installing a new version.
+
+The updater verifies the Windows EXE against the GitHub release asset's SHA-256 digest, then restarts the app from the same folder. If the new EXE cannot start, it restores the previous one. Settings in `portable-data` stay in place. Prereleases are available for manual download on GitHub.
+
 ## Build and test
 
 Install [Rust](https://rustup.rs/) for `x86_64-pc-windows-msvc` and the Visual Studio C++ build tools with a Windows SDK. Run these commands from an **x64 Native Tools Command Prompt** at the repository root.

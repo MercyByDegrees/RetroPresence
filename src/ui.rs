@@ -3,6 +3,7 @@ use crate::{
         self, MAX_POLL_INTERVAL_SECONDS, MIN_POLL_INTERVAL_SECONDS, NAME, Settings, VERSION, wide,
     },
     emulator,
+    update::{self, Check, Release, Staged, Startup},
     worker::{Status, Worker},
 };
 use std::{
@@ -10,6 +11,8 @@ use std::{
     fs, io,
     path::PathBuf,
     ptr::{null, null_mut},
+    sync::mpsc::{self, Receiver, Sender},
+    thread,
 };
 use windows_sys::Win32::{
     Foundation::{
@@ -30,6 +33,7 @@ const MUTEX: &str = "Local\\RetroPresence.Native.Singleton";
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_SHOW: u32 = WM_APP + 2;
 const WM_QUIT_APP: u32 = WM_APP + 3;
+const WM_UPDATE_RESULT: u32 = WM_APP + 4;
 const TIMER: usize = 1;
 const STATUS: usize = 100;
 const BEHAVIOR: usize = 101;
@@ -45,6 +49,7 @@ const REPO_LINK: usize = 115;
 const OPEN_LOGS: usize = 116;
 const LOCAL_TOGGLE: usize = 117;
 const LOCAL_SAVE: usize = 118;
+const CHECK_UPDATES: usize = 119;
 const USERNAME: usize = 200;
 const KEY: usize = 201;
 const INTERVAL: usize = 202;
@@ -100,6 +105,16 @@ struct Control {
     page: Option<Page>,
 }
 
+enum UpdateResult {
+    Checked(io::Result<Check>),
+    Prepared(io::Result<Staged>),
+}
+
+enum UpdateNotice {
+    Offer(Release),
+    Failed(String),
+}
+
 struct Dashboard {
     hwnd: HWND,
     icon: HICON,
@@ -120,6 +135,11 @@ struct Dashboard {
     message: String,
     tray_registered: bool,
     taskbar_created: u32,
+    update_sender: Sender<UpdateResult>,
+    update_receiver: Receiver<UpdateResult>,
+    update_busy: bool,
+    manual_check: bool,
+    update_text: String,
 }
 
 impl Dashboard {
@@ -135,6 +155,7 @@ impl Dashboard {
             ),
         };
         let worker = Worker::new(log_path.clone());
+        let (update_sender, update_receiver) = mpsc::channel();
         let running = settings.configured() && settings.auto_connect;
         if running {
             worker.connect(settings.clone());
@@ -165,6 +186,11 @@ impl Dashboard {
                 message,
                 tray_registered: false,
                 taskbar_created: RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
+                update_sender,
+                update_receiver,
+                update_busy: false,
+                manual_check: false,
+                update_text: String::new(),
             }
         }
     }
@@ -323,6 +349,13 @@ impl Dashboard {
                 BS_OWNERDRAW as u32,
                 Some(Page::About),
             );
+            self.add(
+                CHECK_UPDATES,
+                "BUTTON",
+                "Check for Updates",
+                BS_OWNERDRAW as u32,
+                Some(Page::About),
+            );
             self.refresh_button();
             self.layout();
         }
@@ -379,6 +412,7 @@ impl Dashboard {
                 OPEN_LOGS => (left, h - 71, 132, 34),
                 KEY_LINK => (left + 18, 212, 247, 36),
                 REPO_LINK => (left + 18, 258, 247, 36),
+                CHECK_UPDATES => (left + 18, 304, 247, 36),
                 FIRST_CHECK..=307 => {
                     let pos = (id - FIRST_CHECK) as i32;
                     let col = pos % 2;
@@ -416,6 +450,78 @@ impl Dashboard {
         unsafe {
             InvalidateRect(self.hwnd, null(), 0);
         }
+    }
+
+    fn run_update_task(&self, task: impl FnOnce() -> UpdateResult + Send + 'static) {
+        let sender = self.update_sender.clone();
+        let window = self.hwnd as usize;
+        thread::spawn(move || {
+            if sender.send(task()).is_ok() {
+                unsafe {
+                    PostMessageW(window as HWND, WM_UPDATE_RESULT, 0, 0);
+                }
+            }
+        });
+    }
+
+    fn check_updates(&mut self, manual: bool) {
+        self.manual_check |= manual;
+        if self.update_busy {
+            return;
+        }
+        self.update_busy = true;
+        if manual {
+            self.update_text = "Checking GitHub for updates…".into();
+            self.repaint();
+        }
+        self.run_update_task(|| UpdateResult::Checked(update::check()));
+    }
+
+    fn prepare_update(&mut self, release: Release) {
+        self.update_text = format!("Downloading RetroPresence {}…", release.tag);
+        self.repaint();
+        self.run_update_task(move || UpdateResult::Prepared(update::prepare(&release)));
+    }
+
+    fn apply_update_result(&mut self) -> Option<UpdateNotice> {
+        let result = self.update_receiver.try_recv().ok()?;
+        self.update_busy = false;
+        match result {
+            UpdateResult::Checked(Ok(Check::Available(release))) => {
+                self.update_busy = true;
+                self.manual_check = false;
+                self.update_text = format!("RetroPresence {} is available.", release.tag);
+                self.repaint();
+                return Some(UpdateNotice::Offer(release));
+            }
+            UpdateResult::Checked(result) => {
+                if std::mem::take(&mut self.manual_check) {
+                    self.update_text = match result {
+                        Ok(Check::Current) => format!("RetroPresence v{VERSION} is up to date."),
+                        Ok(Check::Unpublished) => {
+                            "There is no stable release on GitHub yet.".into()
+                        }
+                        Err(err) => format!("Could not check for updates. {err}"),
+                        Ok(Check::Available(_)) => unreachable!(),
+                    };
+                }
+            }
+            UpdateResult::Prepared(result) => {
+                let tray = unsafe { IsWindowVisible(self.hwnd) == 0 };
+                match result.and_then(|staged| staged.launch(tray)) {
+                    Ok(()) => unsafe {
+                        PostMessageW(self.hwnd, WM_QUIT_APP, 0, 0);
+                    },
+                    Err(err) => {
+                        self.update_text = format!("Could not install the update. {err}");
+                        self.repaint();
+                        return Some(UpdateNotice::Failed(self.update_text.clone()));
+                    }
+                }
+            }
+        }
+        self.repaint();
+        None
     }
 
     fn update(&mut self) {
@@ -879,7 +985,7 @@ impl Dashboard {
                 }
             }
             Page::About => {
-                card(dc, left, 103, inner, 268);
+                card(dc, left, 103, inner, 305);
                 text(
                     dc,
                     "RetroPresence",
@@ -892,6 +998,14 @@ impl Dashboard {
                     dc,
                     "A GPL-3.0 fork of CheevoPresence by Denzi.\nRust port maintained by MercyByDegrees.",
                     area(left + 18, 158, inner - 36, 48),
+                    self.body,
+                    MUTED,
+                    DT_WORDBREAK,
+                );
+                text(
+                    dc,
+                    &self.update_text,
+                    area(left + 18, 351, inner - 36, 50),
                     self.body,
                     MUTED,
                     DT_WORDBREAK,
@@ -1067,8 +1181,50 @@ fn open(target: &str) {
     }
 }
 
+fn present_update_result(hwnd: HWND) {
+    let notice = APP.with(|app| app.try_borrow_mut().ok()?.as_mut()?.apply_update_result());
+    match notice {
+        Some(UpdateNotice::Offer(release)) => {
+            let question = wide(&format!(
+                "RetroPresence {} is available. Install it and restart RetroPresence?",
+                release.tag
+            ));
+            let answer = unsafe {
+                MessageBoxW(
+                    hwnd,
+                    question.as_ptr(),
+                    wide("RetroPresence update").as_ptr(),
+                    MB_YESNO | MB_ICONINFORMATION | MB_DEFBUTTON2,
+                )
+            };
+            APP.with(|app| {
+                if let Some(ui) = app.borrow_mut().as_mut() {
+                    if answer == IDYES {
+                        ui.prepare_update(release);
+                    } else {
+                        ui.update_busy = false;
+                    }
+                }
+            });
+        }
+        Some(UpdateNotice::Failed(message)) => unsafe {
+            MessageBoxW(
+                hwnd,
+                wide(&message).as_ptr(),
+                wide("RetroPresence update").as_ptr(),
+                MB_OK | MB_ICONERROR,
+            );
+        },
+        None => {}
+    }
+}
+
 unsafe extern "system" fn procedure(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
+        if message == WM_UPDATE_RESULT {
+            present_update_result(hwnd);
+            return 0;
+        }
         if message == WM_QUIT_APP {
             DestroyWindow(hwnd);
             return 0;
@@ -1156,6 +1312,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
                         BEHAVIOR => ui.select_page(Page::Behavior),
                         LOGS => ui.select_page(Page::Logs),
                         ABOUT => ui.select_page(Page::About),
+                        CHECK_UPDATES => ui.check_updates(true),
                         EMULATORS => ui.select_page(Page::Emulators),
                         LOCAL_TOGGLE => {
                             ui.settings.local_emulator_activity =
@@ -1266,6 +1423,21 @@ pub fn run() -> io::Result<()> {
         if visible {
             PostMessageW(hwnd, WM_SHOW, 0, 0);
         }
+        let startup = update::after_window_started();
+        APP.with(|app| {
+            let mut app = app.borrow_mut();
+            let ui = app.as_mut().unwrap();
+            match startup {
+                Startup::Normal => ui.check_updates(false),
+                Startup::Updated => {
+                    ui.update_text = format!("RetroPresence was updated to v{VERSION}.")
+                }
+                Startup::Recovered => {
+                    ui.update_text =
+                        "The update could not start. The previous version was restored.".into()
+                }
+            }
+        });
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             if IsDialogMessageW(hwnd, &msg) == 0 {
