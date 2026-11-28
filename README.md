@@ -1,150 +1,34 @@
-<div align="center">
+# RetroPresence
 
-<img src=".github/assets/tray-default.png" width="110" alt="CheevoPresence logo" />
+RetroPresence mirrors your current [RetroAchievements](https://retroachievements.org/) game to Discord-compatible desktop clients, including Yapfast. It runs from a single Windows x64 executable with a native Settings window and system tray icon. Settings, polling and Discord RPC run in the same process.
 
-# CheevoPresence
+## Try the Windows preview
 
-**Mirror your RetroAchievements Activity to Discord**
+1. Download `RetroPresence.exe` from [Releases](https://github.com/MercyByDegrees/RetroPresence/releases) and put it in a writable folder.
+2. Open the EXE and enter your RetroAchievements username and Web API key, then select **Connect**. Get the key from your [RetroAchievements settings](https://retroachievements.org/settings).
+3. Open Yapfast or desktop Discord. Start a RetroAchievements-enabled game and allow one polling interval for the update. The **Status** page reports whether the RPC client acknowledged your activity.
+4. Close Settings to keep RetroPresence in the tray. Left-click the tray icon to reopen Settings. Use **Exit App** or **Exit RetroPresence** to clear the activity and quit.
 
-[![Latest Release](https://img.shields.io/github/v/release/denzi-gh/CheevoPresence?style=for-the-badge&logo=github&label=Latest%20Release&color=5865F2)](https://github.com/denzi-gh/CheevoPresence/releases/latest)
-[![Downloads](https://img.shields.io/endpoint?url=https%3A%2F%2Fdenzi.dev%2Fapi%2Fdownloads%2Fdenzi-gh%2FCheevoPresence&style=for-the-badge)](https://github.com/denzi-gh/CheevoPresence/releases)
-[![Support on Ko-fi](https://img.shields.io/badge/Ko--fi-Support-FF5E5B?style=for-the-badge&logo=kofi&logoColor=white)](https://ko-fi.com/denzi)
+The EXE writes `portable-data/config.json` and a local log beside itself. The key is encrypted with Windows DPAPI for the current Windows user. If you have a compatible Windows portable CheevoPresence configuration, you can copy its `portable-data/config.json` to this app's folder while using the same Windows account on the same PC. You can also enter your account details fresh. Share logs only after checking them for account details and never share your config.
 
-</div>
+- `RetroPresence.exe --tray` starts minimized to the tray. `RetroPresence.exe --exit` asks the running instance to exit.
+- The app tries `discord-ipc-0` through `discord-ipc-9` and verifies RPC replies. Yapfast builds that honor RPC activity names can show the game title on both the compact status and expanded card. Card headings can differ in official Discord.
+- The preview defaults to the upstream public Discord application ID for compatibility. You can set `discord_application_id` in `portable-data/config.json` while RetroPresence is closed if you have your own registered Discord application ID.
+- The Rust preview targets Windows x64. Upstream role badges, native autostart integration, automatic updating and macOS/Linux builds are outside this preview.
 
-<br>
+## Build and test
 
-CheevoPresence is a desktop app for Windows, macOS, and Linux that mirrors your RetroAchievements activity to Discord Rich Presence.
+Install [Rust](https://rustup.rs/) for `x86_64-pc-windows-msvc` and the Visual Studio C++ build tools with a Windows SDK. Run these commands from an **x64 Native Tools Command Prompt** at the repository root.
 
-It watches your current RetroAchievements session, detects whether you are actively playing, and updates Discord with your game, platform, achievement progress, and quick links to your RetroAchievements profile, created sets, or game page.
+```text
+cargo test --locked
+cargo build --locked --release
+```
 
-<p align="center">
-  <img src="./.github/assets/cheevopresence1.3.0.png" alt="CheevoPresence settings window" />
-</p>
+The executable is at `target/release/RetroPresence.exe`. The tests cover Windows DPAPI, RetroAchievements response parsing, activity fields and a local named-pipe RPC exchange. To smoke-test the distributable, copy just the EXE to an empty writable directory. Open Settings, close to the tray, and reopen it. Check Task Manager to confirm a single running instance in each state.
 
----
+The Windows workflow tests and builds the EXE. Release maintainers can attach a tested release build to a tag with `gh release create <tag> target/release/RetroPresence.exe --prerelease --generate-notes`.
 
-## What It Does
+## License
 
-- Shows your current RetroAchievements session as a live Discord Rich Presence with the actual game you are playing
-- Shows a live in-app preview of what is currently being mirrored to Discord
-- Detects when you are no longer actively playing and clears the Discord presence
-- Supports profile and game-page buttons in Discord
-- Detects RetroAchievements developer and staff roles, with optional developer activity titles
-- Runs quietly in the background
-
-This app was made with the intent to be as easy and lightweight as possible. You start the app, put in your RetroAchievements username and Web API key, click `Connect`, and it works. Close the settings window and CheevoPresence keeps running in the tray/menu bar.
-
-<p align="center">
-  <img src="./.github/assets/discordquickinfo.png" alt="CheevoPresence settings window" />
-  &nbsp;&nbsp;
-  <img src="./.github/assets/discordactivity.png" alt="CheevoPresence settings window" />
-</p>
-
----
-
-## Getting Started
-
-To use CheevoPresence, you need:
-
-- A [RetroAchievements](https://retroachievements.org/) account
-- Your RetroAchievements Web API key
-- Discord installed and running on the same PC
-
-### First-Time Setup
-
-1. Launch CheevoPresence
-2. Enter your RetroAchievement username
-3. Enter your Web API key
-4. Choose your preferred behavior settings
-5. Click `Connect`
-
-If everything is set up correctly, CheevoPresence will begin updating your Discord Rich Presence automatically.
-
-The settings window also shows your current Discord/RetroAchievements status, a live preview of the presence being sent to Discord, logs, diagnostics, and update notices.
-
-RetroAchievements developer options unlock automatically for accounts with a detected developer-capable role. They can show developer activity titles and optionally link to your created sets while developing achievements.
-
-> [!IMPORTANT]
-> Make sure to close the Settings Window normally, pressing the "Exit App" Button will end the process entirely.
-
-### Tray/Menu-Bar Status
-
-#### Windows / Linux
-
-CheevoPresence uses different tray icons to show its current state:
-
-<div align="center">
-
-| Icon | Tray icon state | Meaning |
-| :---: | :--- | :--- |
-| <img src="./.github/assets/tray-default.png" alt="Default tray icon" width="20" /> | Default app icon | Starting up or connecting |
-| <img src="./.github/assets/tray-active.png" alt="Green tray icon" width="20" /> | Green icon | Connected and actively updating Discord |
-| <img src="./.github/assets/tray-inactive.png" alt="Gray tray icon" width="20" /> | Gray icon | Idle, stopped, not playing, or not currently active |
-| <img src="./.github/assets/tray-error.png" alt="Red tray icon" width="20" /> | Red icon | Something needs attention, such as Discord not being open, a network issue, or an API/config problem |
-
-</div>
-
-#### macOS
-
-CheevoPresence uses a monochrome menu-bar icon that stays template-styled to match the system UI.
-
-<div align="center">
-
-| Preview | Menu-bar state | Meaning |
-| :---: | :--- | :--- |
-| <img src="./.github/assets/macOS_active.png" alt="macOS active menu-bar state" width="42" /> | Active | Connected and actively updating Discord |
-| <img src="./.github/assets/macOS_inactive.png" alt="macOS inactive menu-bar state" width="42" /> | Inactive | Idle, stopped, not playing, or not currently active |
-| <img src="./.github/assets/macOS_error.png" alt="macOS error menu-bar state" width="42" /> | Error | Something needs attention, such as Discord not being open, a network issue, or an API/config problem |
-
-</div>
-
----
-
-## Configuration and Privacy
-
-CheevoPresence does not expect you to keep secrets inside the repository.
-
-- The repository-level `config.json` is ignored by Git
-- Runtime configuration is stored under `%APPDATA%\CheevoPresence\config.json` on Windows
-- Runtime configuration is stored under `~/Library/Application Support/CheevoPresence/config.json` on macOS
-- Runtime configuration is stored under `${XDG_CONFIG_HOME:-~/.config}/CheevoPresence/config.json` on Linux
-- `config.example.json` exists only as a clean template
-
-### Diagnostic Logs
-
-CheevoPresence writes local diagnostic logs so problems can be diagnosed without exposing anything in the app UI.
-
-- Windows logs: `%APPDATA%\CheevoPresence\logs`
-- macOS logs: `~/Library/Application Support/CheevoPresence/logs`
-- Linux logs: `${XDG_STATE_HOME:-~/.local/state}/CheevoPresence/logs`
-
-> [!NOTE]
-> If something is not working, zip that folder and send it to me via Discord or post it in the issue. API keys are not stored in logs!
-
----
-
-## Building the App Yourself
-
-CheevoPresence requires **Python 3.10 or newer** (the build guides use 3.11 or 3.12). If you want to modify or package CheevoPresence yourself, use the platform-specific build guides:
-
-- Windows: [`.github/buildWindows.md`](./.github/buildWindows.md)
-- macOS: [`.github/buildMacOS.md`](./.github/buildMacOS.md)
-- Linux: [`.github/buildLinux.md`](./.github/buildLinux.md)
-
-
-## Support the Project
-
-If CheevoPresence made your setup a little nicer and you feel like supporting the project, a small tip on [Ko-fi](https://ko-fi.com/denzi) would be genuinely appreciated.
-
-<p align="center">
-  <a href="https://ko-fi.com/denzi">
-    <img src="https://img.shields.io/badge/Buy%20me%20a%20coffee-Ko--fi-FF5E5B?style=for-the-badge&logo=kofi&logoColor=white" alt="Support on Ko-fi" />
-  </a>
-</p>
-
-<div align="center">
-
-Thanks for checking out CheevoPresence.
-
-</div>
+RetroPresence is a GPL-3.0 fork of [CheevoPresence](https://github.com/denzi-gh/CheevoPresence) by Denzi and contributors. The history and console artwork mappings come from that project. See [LICENSE](LICENSE) for the terms.

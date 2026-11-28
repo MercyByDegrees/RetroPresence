@@ -1,45 +1,6 @@
-# Python
-__pycache__/
-*.py[cod]
-*.pyd
-*.egg-info/
-.pytest_cache/
-.mypy_cache/
-.ruff_cache/
-.coverage
-coverage.xml
-
-# Virtual environments
-.venv/
-venv/
-env/
-ENV/
-
-# Application secrets
-config.json
-update-test.json
-.env
-.env.*
-.github/docs
-
-# Build artifacts
-build/
-dist/
-*.spec
-version_info.txt
-
-# IDE / editor
-.idea/
-.vscode/
-*.suo
-*.user
-*.userosscache
-*.sln.docstates
-
-# Windows
-Thumbs.db
-Desktop.ini
-$RECYCLE.BIN/
-
-#macOS
-.DS_Store
+/target/
+/portable-data/
+/config.json
+/.env
+*.tmp
+*.log
