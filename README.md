@@ -11,10 +11,21 @@ RetroPresence mirrors your current [RetroAchievements](https://retroachievements
 
 The EXE writes `portable-data/config.json` and a local log beside itself. The key is encrypted with Windows DPAPI for the current Windows user. If you have a compatible Windows portable CheevoPresence configuration, you can copy its `portable-data/config.json` to this app's folder while using the same Windows account on the same PC. You can also enter your account details fresh. Share logs only after checking them for account details and never share your config.
 
+- The default polling interval is 15 seconds. If you're upgrading, open **Behavior** and set **Poll every (seconds)** to 15 to update a previously saved interval. The supported range is 15–120 seconds.
 - `RetroPresence.exe --tray` starts minimized to the tray. `RetroPresence.exe --exit` asks the running instance to exit.
 - The app tries `discord-ipc-0` through `discord-ipc-9` and verifies RPC replies. Yapfast builds that honor RPC activity names can show the game title on both the compact status and expanded card. Card headings can differ in official Discord.
 - The preview defaults to the upstream public Discord application ID for compatibility. You can set `discord_application_id` in `portable-data/config.json` while RetroPresence is closed if you have your own registered Discord application ID.
 - The Rust preview targets Windows x64. Upstream role badges, native autostart integration, automatic updating and macOS/Linux builds are outside this preview.
+
+## Faster local activity
+
+In RetroPresence, open **Emulators**, enable **Use local emulator activity**, and select **Save settings**. Keep your RetroAchievements account connected for achievement counts, artwork and playtime.
+
+- **DuckStation** — In **Settings → Advanced**, enable **Log To File** and set **Log Level** to **Developer** so game unloads are also logged. RetroPresence looks for `duckstation.log` in the emulator's user directory or beside its executable.
+- **PCSX2** — Keep file logging enabled. It is on by default in current builds. RetroPresence looks for `emulog.txt` under the PCSX2 `logs` folder, such as `Documents\PCSX2\logs`, or beside the executable.
+- If the log is in a custom location, paste its full local path into the corresponding **Emulators** field and save. Start or restart the game after enabling file logging.
+
+RetroPresence checks the logs once per second and groups rapid changes before sending them to Discord or Yapfast. **Status** shows the source of the current activity. This preview reads the built-in RetroAchievements integration's log entries. If it cannot identify a local game, it uses RetroAchievements activity. Achievement progress follows the RetroAchievements polling interval.
 
 ## Build and test
 

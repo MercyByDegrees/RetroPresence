@@ -1,16 +1,17 @@
 use crate::{
     config::Settings,
+    emulator::{self, LocalGame, Watch},
     ra::{self, Client, Game, PlayMode, Profile},
     rpc::Rpc,
 };
 use serde_json::{Value, json};
 use std::{
     fs::{self, OpenOptions},
-    io::Write,
+    io::{self, Write},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        mpsc::{self, Receiver, RecvTimeoutError, Sender},
+        mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -25,6 +26,7 @@ pub struct Status {
     pub detail: String,
     pub subdetail: String,
     pub game_id: Option<u64>,
+    pub source: Option<&'static str>,
 }
 
 impl Default for Status {
@@ -37,6 +39,7 @@ impl Default for Status {
             detail: String::new(),
             subdetail: String::new(),
             game_id: None,
+            source: None,
         }
     }
 }
@@ -44,6 +47,7 @@ impl Default for Status {
 enum Command {
     Connect(Settings),
     Disconnect,
+    LookedUp(LookupResult),
     Quit,
 }
 
@@ -58,7 +62,8 @@ impl Worker {
         let (input, jobs) = mpsc::channel();
         let status = Arc::new(Mutex::new(Status::default()));
         let shared = Arc::clone(&status);
-        let join = thread::spawn(move || run(jobs, shared, log));
+        let replies = input.clone();
+        let join = thread::spawn(move || run(jobs, replies, shared, log));
         Self {
             input,
             status,
@@ -107,31 +112,139 @@ fn log(path: &Path, line: &str) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LookupSource {
+    Profile,
+    Emulator { id: u64, session: u64 },
+}
+
+struct LookupRequest {
+    generation: u64,
+    source: LookupSource,
+    settings: Settings,
+    local: Option<LocalGame>,
+    local_game: Option<Game>,
+    cached_profile: Option<(Profile, Game)>,
+    ended_local: Option<(u64, i64)>,
+}
+
+enum LookupData {
+    Remote(Option<(Profile, Game)>),
+    Local(Game),
+}
+
+struct LookupResult {
+    generation: u64,
+    source: LookupSource,
+    result: io::Result<LookupData>,
+}
+
+fn lookup_loop(requests: Receiver<LookupRequest>, replies: Sender<Command>) {
+    let mut client = None;
+    while let Ok(request) = requests.recv() {
+        let result = (|| {
+            if client.is_none() {
+                client = Some(Client::new()?);
+            }
+            lookup(client.as_ref().unwrap(), &request)
+        })();
+        if replies
+            .send(Command::LookedUp(LookupResult {
+                generation: request.generation,
+                source: request.source,
+                result,
+            }))
+            .is_err()
+        {
+            return;
+        }
+    }
+}
+
+fn lookup(client: &Client, request: &LookupRequest) -> io::Result<LookupData> {
+    let settings = &request.settings;
+    if let Some(local) = &request.local {
+        let game = if let Some(mut game) = request.local_game.clone() {
+            client.refresh_progress(settings, &mut game)?;
+            game
+        } else {
+            client.game(settings, &local_profile(local), local.id)?
+        };
+        return Ok(LookupData::Local(game));
+    }
+
+    let profile = client.profile(settings)?;
+    let Some(id) = profile.game_id.filter(|id| {
+        let still_active = settings.timeout == 0
+            || profile
+                .updated
+                .is_some_and(|time| now_epoch().saturating_sub(time) <= settings.timeout as i64);
+        let ended = request.ended_local.is_some_and(|(ended_id, ended_at)| {
+            *id == ended_id && profile.updated.is_none_or(|time| time <= ended_at)
+        });
+        still_active && !ended
+    }) else {
+        return Ok(LookupData::Remote(None));
+    };
+    let game = match &request.cached_profile {
+        Some((previous, game)) if previous == &profile => game.clone(),
+        _ => client.game(settings, &profile, id)?,
+    };
+    Ok(LookupData::Remote(Some((profile, game))))
+}
+
+fn local_profile(game: &LocalGame) -> Profile {
+    Profile {
+        game_id: Some(game.id),
+        title: (!game.title.is_empty()).then(|| game.title.clone()),
+        scene: game.scene.clone(),
+        updated: None,
+    }
+}
+
 struct Session {
     settings: Settings,
-    http: Option<Client>,
-    rpc: Option<Rpc>,
+    generation: u64,
+    watch: Option<Watch>,
+    local: Option<LocalGame>,
+    local_game: Option<Game>,
+    ended_local: Option<(u64, i64)>,
+    waiting_for_lookup: bool,
     cached: Option<(Profile, Game)>,
+    rpc: Option<Rpc>,
     presence: Option<Value>,
     sent_clear: bool,
     started: i64,
     next_ra: Instant,
     next_rpc: Instant,
+    last_publish: Option<Instant>,
+    next_local: Option<Instant>,
     status: Status,
 }
 
 impl Session {
-    fn new(settings: Settings) -> Self {
+    fn new(settings: Settings, generation: u64) -> Self {
+        let now = Instant::now();
+        let watch = settings
+            .local_emulator_activity
+            .then(|| Watch::new(&settings));
         Self {
+            next_local: watch.as_ref().map(|_| now),
+            watch,
             settings,
-            http: None,
-            rpc: None,
+            generation,
+            local: None,
+            local_game: None,
+            ended_local: None,
+            waiting_for_lookup: false,
             cached: None,
+            rpc: None,
             presence: None,
             sent_clear: true,
             started: now_epoch(),
-            next_ra: Instant::now(),
-            next_rpc: Instant::now(),
+            next_ra: now,
+            next_rpc: now,
+            last_publish: None,
             status: Status {
                 running: true,
                 ra: "Checking account…".into(),
@@ -141,65 +254,168 @@ impl Session {
         }
     }
 
-    fn poll(&mut self) {
-        self.next_ra = Instant::now() + Duration::from_secs(self.settings.interval);
-        if self.http.is_none() {
-            match Client::new() {
-                Ok(client) => self.http = Some(client),
-                Err(err) => {
-                    self.failed_achievement_lookup(err.to_string());
-                    return;
+    fn wake_at(&self) -> Instant {
+        let cloud = self.next_ra.min(self.next_rpc);
+        self.next_local.map_or(cloud, |local| local.min(cloud))
+    }
+
+    fn source(&self) -> LookupSource {
+        self.local
+            .as_ref()
+            .map_or(LookupSource::Profile, |local| LookupSource::Emulator {
+                id: local.id,
+                session: local.session,
+            })
+    }
+
+    fn tick(&mut self, lookups: &SyncSender<LookupRequest>) {
+        if self.next_local.is_some_and(|time| Instant::now() >= time)
+            && let Some(watch) = &mut self.watch
+        {
+            self.next_local = Some(Instant::now() + emulator::CHECK_INTERVAL);
+            let snapshot = watch.poll();
+            self.update_local(snapshot);
+        }
+        if Instant::now() >= self.next_ra {
+            self.request_lookup(lookups);
+        }
+        if Instant::now() >= self.next_rpc {
+            self.mirror();
+        }
+    }
+
+    fn update_local(&mut self, snapshot: Option<LocalGame>) {
+        if self.local == snapshot {
+            return;
+        }
+        let previous_source = self.source();
+        let previous = std::mem::replace(&mut self.local, snapshot);
+        if self.source() != previous_source {
+            let previous_game = self.local_game.take();
+            let previous_cloud = self.cached.take();
+            if let Some(local) = &self.local {
+                self.local_game = previous_game
+                    .or_else(|| previous_cloud.map(|(_, game)| game))
+                    .filter(|game| game.id == local.id);
+                let history = self.local_game.as_ref().map_or(0, |game| game.playtime);
+                self.start_timer(history);
+            } else if let Some(ended) = previous {
+                self.ended_local = Some((ended.id, now_epoch()));
+            }
+            self.next_ra = Instant::now();
+        }
+        self.render();
+    }
+
+    fn request_lookup(&mut self, lookups: &SyncSender<LookupRequest>) {
+        let now = Instant::now();
+        if !self.waiting_for_lookup
+            && lookups
+                .try_send(LookupRequest {
+                    generation: self.generation,
+                    source: self.source(),
+                    settings: self.settings.clone(),
+                    local: self.local.clone(),
+                    local_game: self.local_game.clone(),
+                    cached_profile: self.cached.clone(),
+                    ended_local: self.ended_local,
+                })
+                .is_ok()
+        {
+            self.waiting_for_lookup = true;
+            self.next_ra = now + Duration::from_secs(self.settings.interval);
+        } else {
+            self.next_ra = now + Duration::from_secs(1);
+        }
+    }
+
+    fn apply_lookup(&mut self, response: LookupResult) {
+        if self.generation != response.generation {
+            return;
+        }
+        self.waiting_for_lookup = false;
+        if self.source() != response.source {
+            self.next_ra = Instant::now();
+            return;
+        }
+        match response.result {
+            Ok(LookupData::Remote(value)) => {
+                self.status.ra = "Connected".into();
+                if let Some((_, game)) = &value
+                    && self.status.game_id != Some(game.id)
+                {
+                    let playtime = game.playtime;
+                    self.start_timer(playtime);
                 }
+                self.cached = value;
+            }
+            Ok(LookupData::Local(game)) => {
+                self.status.ra = "Connected".into();
+                if self.local_game.is_none() && self.settings.show_total_playtime {
+                    self.start_timer(game.playtime);
+                }
+                self.local_game = Some(game);
+            }
+            Err(err) => {
+                self.status.ra = err.to_string();
+                self.cached = None;
             }
         }
-        let client = self.http.as_ref().unwrap();
-        let profile = match client.profile(&self.settings) {
-            Ok(profile) => profile,
-            Err(err) => {
-                self.failed_achievement_lookup(err.to_string());
+        self.render();
+    }
+
+    fn start_timer(&mut self, history: u64) {
+        let history = if self.settings.show_total_playtime {
+            i64::try_from(history).unwrap_or(i64::MAX)
+        } else {
+            0
+        };
+        self.started = now_epoch().saturating_sub(history);
+    }
+
+    fn render(&mut self) {
+        if let Some(local) = &self.local {
+            let (console_id, console) = local.emulator.console();
+            let mut game = self.local_game.clone().unwrap_or_else(|| Game {
+                id: local.id,
+                title: String::new(),
+                console: console.into(),
+                console_id,
+                image: None,
+                total: 0,
+                achieved: 0,
+                hardcore: 0,
+                playtime: 0,
+                mode: None,
+            });
+            if !local.title.is_empty() {
+                game.title.clone_from(&local.title);
+            }
+            if game.title.is_empty() {
+                self.show_idle("Getting game details from RetroAchievements…");
                 return;
             }
-        };
-        self.status.ra = "Connected".into();
-        let Some(id) = profile.game_id.filter(|_| {
-            self.settings.timeout == 0
-                || profile.updated.is_some_and(|time| {
-                    now_epoch().saturating_sub(time) <= self.settings.timeout as i64
-                })
-        }) else {
-            self.status.title = "No active game".into();
-            self.status.detail = "Start a RetroAchievements game to publish activity.".into();
-            self.status.subdetail.clear();
-            self.status.game_id = None;
-            self.status.discord = "Waiting for activity".into();
-            self.set_presence(None);
-            return;
-        };
-        if !self
-            .cached
-            .as_ref()
-            .is_some_and(|(prior, _)| prior == &profile)
-        {
-            let game = match client.game(&self.settings, &profile, id) {
-                Ok(game) => game,
-                Err(err) => {
-                    self.failed_achievement_lookup(err.to_string());
-                    return;
-                }
-            };
-            if self.status.game_id != Some(id) {
-                let history = if self.settings.show_total_playtime {
-                    game.playtime as i64
-                } else {
-                    0
-                };
-                self.started = now_epoch().saturating_sub(history);
-            }
-            self.cached = Some((profile, game));
-        } else if self.status.game_id != Some(id) {
-            self.started = now_epoch();
+            let profile = local_profile(local);
+            let source = local.emulator.name();
+            self.show_game(&profile, &game, source);
+        } else if let Some((profile, game)) = self.cached.clone() {
+            self.show_game(&profile, &game, "RetroAchievements");
+        } else {
+            self.show_idle("Start a RetroAchievements game to publish activity.");
         }
-        let (profile, game) = self.cached.as_ref().unwrap();
+    }
+
+    fn show_idle(&mut self, detail: &str) {
+        self.status.title = "No active game".into();
+        self.status.detail = detail.into();
+        self.status.subdetail.clear();
+        self.status.game_id = None;
+        self.status.source = None;
+        self.status.discord = "Waiting for activity".into();
+        self.set_presence(None);
+    }
+
+    fn show_game(&mut self, profile: &Profile, game: &Game, source: &'static str) {
         let built = activity(&self.settings, profile, game, self.started);
         self.status.title = built["name"].as_str().unwrap_or("").to_owned();
         self.status.detail = profile.scene.clone();
@@ -208,24 +424,19 @@ impl Session {
         } else {
             game.console.clone()
         };
-        self.status.game_id = Some(id);
+        self.status.game_id = Some(game.id);
+        self.status.source = Some(source);
         self.set_presence(Some(built));
-    }
-
-    fn failed_achievement_lookup(&mut self, message: String) {
-        self.status.ra = message;
-        self.status.discord = "Waiting for activity".into();
-        self.status.title = "No active game".into();
-        self.status.detail.clear();
-        self.status.subdetail.clear();
-        self.status.game_id = None;
-        self.set_presence(None);
     }
 
     fn set_presence(&mut self, value: Option<Value>) {
         if self.presence != value {
+            let now = Instant::now();
+            self.next_rpc = match (self.last_publish, &value, &self.local) {
+                (Some(last), Some(_), Some(_)) => now.max(last + Duration::from_secs(5)),
+                _ => now,
+            };
             self.presence = value;
-            self.next_rpc = Instant::now();
         }
     }
 
@@ -248,7 +459,9 @@ impl Session {
         if self.rpc.is_some() {
             self.status.discord = "Activity published".into();
             self.sent_clear = false;
-            self.next_rpc = Instant::now() + Duration::from_secs(30);
+            let now = Instant::now();
+            self.last_publish = Some(now);
+            self.next_rpc = now + Duration::from_secs(30);
         } else {
             self.status.discord = "Discord or Yapfast RPC unavailable".into();
             self.sent_clear = true;
@@ -266,18 +479,21 @@ impl Session {
     }
 }
 
-fn run(jobs: Receiver<Command>, output: Arc<Mutex<Status>>, log_path: PathBuf) {
+fn run(
+    jobs: Receiver<Command>,
+    replies: Sender<Command>,
+    output: Arc<Mutex<Status>>,
+    log_path: PathBuf,
+) {
+    let (lookups, requests) = mpsc::sync_channel(1);
+    thread::spawn(move || lookup_loop(requests, replies));
+    let mut generation = 0;
     let mut active: Option<Session> = None;
     let mut last = Status::default();
     log(&log_path, "RetroPresence started");
     loop {
         let job = if let Some(session) = &active {
-            jobs.recv_timeout(
-                session
-                    .next_ra
-                    .min(session.next_rpc)
-                    .saturating_duration_since(Instant::now()),
-            )
+            jobs.recv_timeout(session.wake_at().saturating_duration_since(Instant::now()))
         } else {
             jobs.recv().map_err(|_| RecvTimeoutError::Disconnected)
         };
@@ -286,13 +502,19 @@ fn run(jobs: Receiver<Command>, output: Arc<Mutex<Status>>, log_path: PathBuf) {
                 if let Some(session) = &mut active {
                     session.clear();
                 }
-                active = Some(Session::new(settings));
+                generation += 1;
+                active = Some(Session::new(settings, generation));
             }
             Ok(Command::Disconnect) => {
                 if let Some(session) = &mut active {
                     session.clear();
                 }
                 active = None;
+            }
+            Ok(Command::LookedUp(response)) => {
+                if let Some(session) = &mut active {
+                    session.apply_lookup(response);
+                }
             }
             Ok(Command::Quit) | Err(RecvTimeoutError::Disconnected) => {
                 if let Some(session) = &mut active {
@@ -302,12 +524,7 @@ fn run(jobs: Receiver<Command>, output: Arc<Mutex<Status>>, log_path: PathBuf) {
             }
             Err(RecvTimeoutError::Timeout) => {
                 if let Some(session) = &mut active {
-                    if Instant::now() >= session.next_ra {
-                        session.poll();
-                    }
-                    if Instant::now() >= session.next_rpc {
-                        session.mirror();
-                    }
+                    session.tick(&lookups);
                 }
             }
         }
@@ -324,6 +541,12 @@ fn run(jobs: Receiver<Command>, output: Arc<Mutex<Status>>, log_path: PathBuf) {
             }
             if last.game_id != update.game_id {
                 log(&log_path, &format!("Game ID {:?}", update.game_id));
+            }
+            if last.source != update.source {
+                log(
+                    &log_path,
+                    &format!("Activity source {}", update.source.unwrap_or("None")),
+                );
             }
             *output.lock().unwrap() = update.clone();
             last = update;
@@ -446,6 +669,67 @@ fn activity(settings: &Settings, profile: &Profile, game: &Game, start: i64) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::emulator::Emulator;
+
+    #[test]
+    fn local_scene_uses_only_progress_from_the_current_game() {
+        let mut settings = Settings::default();
+        settings.local_emulator_activity = true;
+        let mut session = Session::new(settings, 1);
+        let mut duck = LocalGame {
+            emulator: Emulator::DuckStation,
+            id: 1,
+            title: "Resident Evil".into(),
+            scene: "Title Screen".into(),
+            session: 101,
+        };
+        session.update_local(Some(duck.clone()));
+        assert_eq!(session.status.title, "Resident Evil");
+        assert_eq!(session.status.detail, "Title Screen");
+
+        duck.scene = "Entering the mansion".into();
+        session.update_local(Some(duck));
+        let progress = Game {
+            id: 1,
+            title: "Old service title".into(),
+            console: "PlayStation".into(),
+            console_id: 12,
+            image: None,
+            total: 10,
+            achieved: 4,
+            hardcore: 2,
+            playtime: 300,
+            mode: Some(PlayMode::Softcore),
+        };
+        let source = session.source();
+        session.apply_lookup(LookupResult {
+            generation: 1,
+            source,
+            result: Ok(LookupData::Local(progress.clone())),
+        });
+        assert_eq!(session.status.detail, "Entering the mansion");
+        assert_eq!(session.status.title, "Resident Evil");
+        assert!(session.status.subdetail.contains("Softcore (4 of 10)"));
+        assert_eq!(session.status.source, Some("DuckStation"));
+
+        session.update_local(Some(LocalGame {
+            emulator: Emulator::Pcsx2,
+            id: 2,
+            title: "Gran Turismo".into(),
+            scene: "On the track".into(),
+            session: 102,
+        }));
+        session.apply_lookup(LookupResult {
+            generation: 1,
+            source,
+            result: Ok(LookupData::Local(progress)),
+        });
+        assert_eq!(session.status.title, "Gran Turismo");
+        assert_eq!(session.status.subdetail, "PlayStation 2");
+        session.update_local(None);
+        assert_eq!(session.ended_local.map(|(id, _)| id), Some(2));
+        assert!(session.presence.is_none());
+    }
 
     #[test]
     fn game_name_and_display_type_match_yapfast_and_discord() {

@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod config;
+mod emulator;
 mod ra;
 mod rpc;
 mod ui;

@@ -16,6 +16,8 @@ use windows_sys::Win32::{
 
 pub const NAME: &str = "RetroPresence";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const MIN_POLL_INTERVAL_SECONDS: u64 = 15;
+pub const MAX_POLL_INTERVAL_SECONDS: u64 = 120;
 // Legacy public Discord application ID. It keeps official Discord working until
 // RetroPresence has its own registered application ID.
 pub const COMPATIBILITY_RPC_ID: &str = "1485964205713788958";
@@ -56,6 +58,9 @@ pub struct Settings {
     pub show_developer_sets_button: bool,
     pub discord_application_id: String,
     pub auto_connect: bool,
+    pub local_emulator_activity: bool,
+    pub duckstation_log: PathBuf,
+    pub pcsx2_log: PathBuf,
 }
 
 impl Default for Settings {
@@ -64,7 +69,7 @@ impl Default for Settings {
             username: String::new(),
             apikey: String::new(),
             apikey_protected: String::new(),
-            interval: 45,
+            interval: MIN_POLL_INTERVAL_SECONDS,
             timeout: 130,
             show_profile_button: true,
             show_gamepage_button: true,
@@ -76,6 +81,9 @@ impl Default for Settings {
             show_developer_sets_button: true,
             discord_application_id: COMPATIBILITY_RPC_ID.into(),
             auto_connect: true,
+            local_emulator_activity: false,
+            duckstation_log: PathBuf::new(),
+            pcsx2_log: PathBuf::new(),
         }
     }
 }
@@ -84,7 +92,9 @@ impl Settings {
     pub fn normalize(&mut self) {
         self.username = self.username.trim().to_string();
         self.apikey = self.apikey.trim().to_string();
-        self.interval = self.interval.clamp(45, 120);
+        self.interval = self
+            .interval
+            .clamp(MIN_POLL_INTERVAL_SECONDS, MAX_POLL_INTERVAL_SECONDS);
         self.timeout = if self.timeout == 0 {
             0
         } else {
@@ -195,6 +205,19 @@ fn dpapi(data: &[u8], protect: bool) -> io::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn defaults_to_fifteen_seconds_and_keeps_valid_saved_intervals() {
+        assert_eq!(Settings::default().interval, 15);
+        for (saved, expected) in [(14, 15), (15, 15), (45, 45), (121, 120)] {
+            let mut settings = Settings {
+                interval: saved,
+                ..Settings::default()
+            };
+            settings.normalize();
+            assert_eq!(settings.interval, expected);
+        }
+    }
 
     #[test]
     fn config_round_trip_protects_credentials_and_uses_legacy_field_names() {

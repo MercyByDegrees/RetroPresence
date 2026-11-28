@@ -158,6 +158,39 @@ impl Client {
         })
     }
 
+    pub fn refresh_progress(&self, settings: &Settings, game: &mut Game) -> io::Result<()> {
+        if !settings.show_achievement_progress {
+            return Ok(());
+        }
+        let username = encode_component(&settings.username);
+        let key = encode_component(&settings.apikey);
+        let id = game.id;
+        let query = format!("/API/API_GetUserProgress.php?u={username}&y={key}&i={id}");
+        let payload = self.get_json(LEGACY, &query, "Accept: application/json\r\n")?;
+        let row = &payload[id.to_string()];
+        let (Some(total), Some(achieved), Some(hardcore)) = (
+            number(&row["NumPossibleAchievements"]),
+            number(&row["NumAchieved"]),
+            number(&row["NumAchievedHardcore"]),
+        ) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "RetroAchievements did not return game progress",
+            ));
+        };
+        if game.achieved != achieved || game.hardcore != hardcore {
+            game.mode = self
+                .play_mode(settings, &username, id)
+                .ok()
+                .flatten()
+                .or(game.mode);
+        }
+        game.total = total;
+        game.achieved = achieved;
+        game.hardcore = hardcore;
+        Ok(())
+    }
+
     fn play_mode(
         &self,
         settings: &Settings,

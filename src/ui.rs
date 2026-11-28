@@ -1,5 +1,8 @@
 use crate::{
-    config::{self, NAME, Settings, VERSION, wide},
+    config::{
+        self, MAX_POLL_INTERVAL_SECONDS, MIN_POLL_INTERVAL_SECONDS, NAME, Settings, VERSION, wide,
+    },
+    emulator,
     worker::{Status, Worker},
 };
 use std::{
@@ -29,9 +32,10 @@ const WM_SHOW: u32 = WM_APP + 2;
 const WM_QUIT_APP: u32 = WM_APP + 3;
 const TIMER: usize = 1;
 const STATUS: usize = 100;
-const BEHAVIOUR: usize = 101;
+const BEHAVIOR: usize = 101;
 const LOGS: usize = 102;
 const ABOUT: usize = 103;
+const EMULATORS: usize = 104;
 const CONNECT: usize = 110;
 const EXIT: usize = 111;
 const GAME_LINK: usize = 112;
@@ -39,11 +43,15 @@ const SAVE: usize = 113;
 const KEY_LINK: usize = 114;
 const REPO_LINK: usize = 115;
 const OPEN_LOGS: usize = 116;
+const LOCAL_TOGGLE: usize = 117;
+const LOCAL_SAVE: usize = 118;
 const USERNAME: usize = 200;
 const KEY: usize = 201;
 const INTERVAL: usize = 202;
 const TIMEOUT: usize = 203;
 const LOG_TEXT: usize = 204;
+const DUCK_LOG: usize = 205;
+const PCSX2_LOG: usize = 206;
 const FIRST_CHECK: usize = 300;
 const TRAY_OPEN: u32 = 2010;
 const TRAY_EXIT: u32 = 2011;
@@ -80,9 +88,10 @@ thread_local! {
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
     Status,
-    Behaviour,
+    Behavior,
     Logs,
     About,
+    Emulators,
 }
 
 struct Control {
@@ -189,9 +198,10 @@ impl Dashboard {
         unsafe {
             for (id, label) in [
                 (STATUS, "Status"),
-                (BEHAVIOUR, "Behaviour"),
+                (BEHAVIOR, "Behavior"),
                 (LOGS, "Logs"),
                 (ABOUT, "About"),
+                (EMULATORS, "Emulators"),
                 (EXIT, "Exit App"),
             ] {
                 self.add(id, "BUTTON", label, BS_OWNERDRAW as u32, None);
@@ -229,21 +239,21 @@ impl Dashboard {
                 "EDIT",
                 &self.settings.interval.to_string(),
                 WS_BORDER | ES_NUMBER as u32,
-                Some(Page::Behaviour),
+                Some(Page::Behavior),
             );
             self.add(
                 TIMEOUT,
                 "EDIT",
                 &self.settings.timeout.to_string(),
                 WS_BORDER | ES_NUMBER as u32,
-                Some(Page::Behaviour),
+                Some(Page::Behavior),
             );
             self.add(
                 SAVE,
                 "BUTTON",
                 "Save settings",
                 BS_OWNERDRAW as u32,
-                Some(Page::Behaviour),
+                Some(Page::Behavior),
             );
             for (index, text) in CHECK_LABELS.iter().enumerate() {
                 self.add(
@@ -251,7 +261,7 @@ impl Dashboard {
                     "BUTTON",
                     text,
                     BS_OWNERDRAW as u32,
-                    Some(Page::Behaviour),
+                    Some(Page::Behavior),
                 );
             }
             self.add(
@@ -272,6 +282,32 @@ impl Dashboard {
                 "Open log folder",
                 BS_OWNERDRAW as u32,
                 Some(Page::Logs),
+            );
+            self.add(
+                LOCAL_TOGGLE,
+                "BUTTON",
+                "Use local emulator activity",
+                BS_OWNERDRAW as u32,
+                Some(Page::Emulators),
+            );
+            for (id, path) in [
+                (DUCK_LOG, self.settings.duckstation_log.clone()),
+                (PCSX2_LOG, self.settings.pcsx2_log.clone()),
+            ] {
+                self.add(
+                    id,
+                    "EDIT",
+                    &path.to_string_lossy(),
+                    WS_BORDER | ES_AUTOHSCROLL as u32,
+                    Some(Page::Emulators),
+                );
+            }
+            self.add(
+                LOCAL_SAVE,
+                "BUTTON",
+                "Save settings",
+                BS_OWNERDRAW as u32,
+                Some(Page::Emulators),
             );
             self.add(
                 KEY_LINK,
@@ -319,7 +355,15 @@ impl Dashboard {
             let inner = w - left - 28;
             let columns = (inner - 58) / 2;
             let (x, y, cx, cy) = match id {
-                STATUS..=ABOUT => (14, 88 + (id - STATUS) as i32 * 47, 155, 39),
+                STATUS..=EMULATORS => {
+                    let row = match id {
+                        EMULATORS => 2,
+                        LOGS => 3,
+                        ABOUT => 4,
+                        _ => (id - STATUS) as i32,
+                    };
+                    (14, 88 + row * 47, 155, 39)
+                }
                 EXIT => (w - 139, h - 58, 111, 36),
                 CONNECT => (left, h - 58, 126, 36),
                 GAME_LINK => (left + 144, h - 58, 155, 36),
@@ -327,7 +371,10 @@ impl Dashboard {
                 KEY => (left + 29 + columns, 418, columns, 32),
                 INTERVAL => (left + 17, 150, 110, 32),
                 TIMEOUT => (left + inner / 2 + 4, 150, 110, 32),
-                SAVE => (left, h - 58, 125, 36),
+                SAVE | LOCAL_SAVE => (left, h - 58, 125, 36),
+                LOCAL_TOGGLE => (left + 16, 121, inner - 32, 38),
+                DUCK_LOG => (left + 16, 243, inner - 32, 32),
+                PCSX2_LOG => (left + 16, 311, inner - 32, 32),
                 LOG_TEXT => (left, 99, inner, h - 186),
                 OPEN_LOGS => (left, h - 71, 132, 34),
                 KEY_LINK => (left + 18, 212, 247, 36),
@@ -420,22 +467,35 @@ impl Dashboard {
 
     fn save(&mut self) -> bool {
         let mut settings = self.settings.clone();
-        if self.current_page == Page::Behaviour {
+        if self.current_page == Page::Behavior {
             let interval = read_text(self.control(INTERVAL)).parse::<u64>();
             let timeout = read_text(self.control(TIMEOUT)).parse::<u64>();
             match (interval, timeout) {
-                (Ok(interval @ 45..=120), Ok(timeout @ 0..=3600))
-                    if timeout == 0 || timeout >= 130 =>
-                {
+                (
+                    Ok(interval @ MIN_POLL_INTERVAL_SECONDS..=MAX_POLL_INTERVAL_SECONDS),
+                    Ok(timeout @ 0..=3600),
+                ) if timeout == 0 || timeout >= 130 => {
                     settings.interval = interval;
                     settings.timeout = timeout;
                 }
                 _ => {
-                    self.message =
-                        "Use 45–120 s for polling and 0 or 130–3600 s for inactivity.".into();
+                    self.message = format!(
+                        "Use {MIN_POLL_INTERVAL_SECONDS}–{MAX_POLL_INTERVAL_SECONDS} s for polling and 0 or 130–3600 s for inactivity."
+                    );
                     self.repaint();
                     return false;
                 }
+            }
+        } else if self.current_page == Page::Emulators {
+            settings.duckstation_log = PathBuf::from(read_text(self.control(DUCK_LOG)).trim());
+            settings.pcsx2_log = PathBuf::from(read_text(self.control(PCSX2_LOG)).trim());
+            if [&settings.duckstation_log, &settings.pcsx2_log]
+                .into_iter()
+                .any(|path| !path.as_os_str().is_empty() && !emulator::is_local_path(path))
+            {
+                self.message = "Enter a full local log path or leave it blank.".into();
+                self.repaint();
+                return false;
             }
         } else {
             settings.username = read_text(self.control(USERNAME));
@@ -607,12 +667,13 @@ impl Dashboard {
                 "Status",
                 "RetroAchievements activity in Discord and Yapfast",
             ),
-            Page::Behaviour => (
-                "Behaviour",
+            Page::Behavior => (
+                "Behavior",
                 "Choose when activity updates and what it shows.",
             ),
             Page::Logs => ("Logs", "Connection changes and recent game IDs"),
             Page::About => ("About", "RetroPresence for Windows"),
+            Page::Emulators => ("Emulators", "Faster activity from DuckStation and PCSX2"),
         };
         text(
             dc,
@@ -674,9 +735,13 @@ impl Dashboard {
                     );
                 }
                 card(dc, left, 196, inner, 143);
+                let activity_heading = self.snapshot.source.map_or_else(
+                    || "CURRENT ACTIVITY".to_string(),
+                    |source| format!("CURRENT ACTIVITY  ·  {source}"),
+                );
                 text(
                     dc,
-                    "CURRENT ACTIVITY",
+                    &activity_heading,
                     area(left + 16, 210, inner - 30, 20),
                     self.body,
                     AMBER,
@@ -737,7 +802,7 @@ impl Dashboard {
                     DT_SINGLELINE | DT_END_ELLIPSIS,
                 );
             }
-            Page::Behaviour => {
+            Page::Behavior => {
                 card(dc, left, 103, inner, 100);
                 text(
                     dc,
@@ -758,6 +823,41 @@ impl Dashboard {
                 card(dc, left, 213, inner, 199);
             }
             Page::Logs => {}
+            Page::Emulators => {
+                card(dc, left, 103, inner, 273);
+                text(
+                    dc,
+                    "Enable file logging in the emulator. RetroAchievements supplies progress.",
+                    area(left + 16, 176, inner - 32, 45),
+                    self.body,
+                    MUTED,
+                    DT_WORDBREAK,
+                );
+                text(
+                    dc,
+                    "DuckStation log path (optional)",
+                    area(left + 16, 221, inner - 32, 22),
+                    self.body,
+                    TEXT,
+                    DT_SINGLELINE,
+                );
+                text(
+                    dc,
+                    "PCSX2 log path (optional)",
+                    area(left + 16, 289, inner - 32, 22),
+                    self.body,
+                    TEXT,
+                    DT_SINGLELINE,
+                );
+                text(
+                    dc,
+                    "Leave paths blank to look in the usual folders.",
+                    area(left + 16, 351, inner - 32, 22),
+                    self.body,
+                    MUTED,
+                    DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
+            }
             Page::About => {
                 card(dc, left, 103, inner, 268);
                 text(
@@ -792,16 +892,21 @@ impl Dashboard {
         let id = item.CtlID as usize;
         let page = match self.current_page {
             Page::Status => STATUS,
-            Page::Behaviour => BEHAVIOUR,
+            Page::Behavior => BEHAVIOR,
             Page::Logs => LOGS,
             Page::About => ABOUT,
+            Page::Emulators => EMULATORS,
         };
         let selected = id == page;
-        let primary = (id == CONNECT && !self.running) || id == SAVE;
-        let selected_check =
-            (FIRST_CHECK..FIRST_CHECK + CHECK_LABELS.len()).contains(&id) && self.check(id, false);
+        let primary = (id == CONNECT && !self.running) || matches!(id, SAVE | LOCAL_SAVE);
+        let behavior_check = (FIRST_CHECK..FIRST_CHECK + CHECK_LABELS.len()).contains(&id);
+        let selected_check = if id == LOCAL_TOGGLE {
+            self.settings.local_emulator_activity
+        } else {
+            behavior_check && self.check(id, false)
+        };
         let mut label = read_text(item.hwndItem);
-        if id >= FIRST_CHECK {
+        if id == LOCAL_TOGGLE || behavior_check {
             label = format!("{}  {label}", if selected_check { "☑" } else { "☐" });
         }
         let accent = primary || selected;
@@ -1028,14 +1133,20 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
                     }
                     match w & 0xffff {
                         STATUS => ui.select_page(Page::Status),
-                        BEHAVIOUR => ui.select_page(Page::Behaviour),
+                        BEHAVIOR => ui.select_page(Page::Behavior),
                         LOGS => ui.select_page(Page::Logs),
                         ABOUT => ui.select_page(Page::About),
+                        EMULATORS => ui.select_page(Page::Emulators),
+                        LOCAL_TOGGLE => {
+                            ui.settings.local_emulator_activity =
+                                !ui.settings.local_emulator_activity;
+                            InvalidateRect(ui.control(LOCAL_TOGGLE), null(), 1);
+                        }
                         CONNECT => ui.toggle_connection(),
                         EXIT => {
                             PostMessageW(hwnd, WM_QUIT_APP, 0, 0);
                         }
-                        SAVE => {
+                        SAVE | LOCAL_SAVE => {
                             if ui.save() && ui.running {
                                 ui.worker.connect(ui.settings.clone());
                             }

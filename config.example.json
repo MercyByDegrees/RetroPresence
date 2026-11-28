@@ -1,6 +1,6 @@
 {
   "username": "",
-  "interval": 45,
+  "interval": 15,
   "timeout": 130,
   "show_profile_button": true,
   "show_gamepage_button": true,
@@ -10,5 +10,8 @@
   "strip_game_type_from_title": true,
   "use_retroachievements_developer_titles": true,
   "show_developer_sets_button": true,
-  "auto_connect": true
+  "auto_connect": true,
+  "local_emulator_activity": false,
+  "duckstation_log": "",
+  "pcsx2_log": ""
 }
